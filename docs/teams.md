@@ -70,6 +70,14 @@ key. Any later `Teams` instance for the same app can `reply()` to the saved
 message. `metadata["sender_object_id"]` with `metadata["tenant_id"]` identifies
 the Microsoft Entra user.
 
+A message is accepted only with the Bot Connector's own token: its issuer is
+`https://api.botframework.com` and its `serviceurl` claim equals the activity's
+`serviceUrl`, as Microsoft
+[requires](https://learn.microsoft.com/en-us/azure/bot-service/rest-api/bot-framework-rest-connector-authentication#step-4-verify-the-jwt-token).
+A token your own tenant issued for the app is refused, on `accept()` and on the
+built-in route, because any application in the tenant can obtain one and it says
+nothing about who sent the activity.
+
 Normal messages are acknowledged with HTTP 202 after admission to bounded
 background work; replies use a fresh continuation context, not an expired HTTP
 turn. A full queue returns 503 before admission. See [delivery semantics](providers.md#delivery-and-shutdown).
@@ -79,8 +87,13 @@ Replies are sent as Teams
 so Markdown from a model renders with tables, fenced code and task lists. HTML is
 not rendered. A reply accepts up to 24,000 UTF-8 bytes, leaving room for the
 activity envelope below Teams' message limit. Split larger answers into separate
-replies. Incoming file/card metadata is retained, but download, upload, cards,
-card actions, and native-history capabilities are not implemented here.
+replies. When Microsoft refuses a reply, or cannot be reached, `reply()` raises
+`TeamsError` with `status` and `retry_after`: send the same reply again after
+that many seconds, or not at all when it is `None`. Microsoft's 412, 429, 502
+and 504 are retried, honoring `Retry-After` between 1 second and 1 hour. Any
+other exception leaves the outcome unknown. Incoming file/card metadata is
+retained, but download, upload, cards, card actions, and native-history
+capabilities are not implemented here.
 
 ## Troubleshooting and maintenance
 

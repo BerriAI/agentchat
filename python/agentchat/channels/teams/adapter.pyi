@@ -29,3 +29,11 @@ class Teams:
     def _validate_service_url(self, url: str) -> None: ...
     @staticmethod
     async def _turn_error(context: TurnContext, error: Exception) -> None: ...
+
+class TeamsError(RuntimeError):
+    """Microsoft refused a reply, or was never reached, so the reply was not sent.
+
+    Send it again after ``retry_after`` seconds. ``None`` means Microsoft's answer is final.
+    """
+    status: int | None
+    retry_after: float | None
