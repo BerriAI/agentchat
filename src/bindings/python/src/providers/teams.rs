@@ -6,7 +6,8 @@ use crate::{
 use agentchat_providers::teams as policy;
 use pyo3::{
     exceptions::{
-        PyAttributeError, PyModuleNotFoundError, PyRuntimeError, PyTypeError, PyValueError,
+        PyAttributeError, PyModuleNotFoundError, PyPermissionError, PyRuntimeError, PyTypeError,
+        PyValueError,
     },
     prelude::*,
     types::{PyDict, PyList, PyTuple, PyType},
@@ -664,6 +665,61 @@ impl Teams {
     fn _validate_service_url(&self, py: Python<'_>, url: &str) -> PyResult<()> {
         self.validate_url(py, url)
     }
+    /// One request for a host that owns HTTP and saves the message before acknowledging.
+    #[pyo3(signature=(authorization, activity))]
+    fn accept(
+        slf: Py<Self>,
+        py: Python<'_>,
+        authorization: Option<String>,
+        activity: Object,
+    ) -> Output {
+        host::coroutine(py, async move {
+            let denied = || PyPermissionError::new_err("Teams request is not authenticated");
+            let pending = Python::attach(|py| {
+                let mut parts = authorization.as_deref().unwrap_or("").split_whitespace();
+                let token = match (parts.next(), parts.next(), parts.next()) {
+                    (Some(scheme), Some(token), None) if scheme.eq_ignore_ascii_case("bearer") => {
+                        token
+                    }
+                    _ => return Err(denied()),
+                };
+                let validator = py
+                    .import("microsoft_agents.hosting.core")?
+                    .getattr("JwtTokenValidator")?
+                    .call1((slf.borrow(py)._auth.bind(py),))?;
+                Ok(validator.call_method1("validate_token", (token,))?.unbind())
+            })?;
+            let claims = host::await_py(pending).await.map_err(|e| {
+                Python::attach(|py| {
+                    let rejected = py
+                        .import("jwt")
+                        .and_then(|m| m.getattr("PyJWTError"))
+                        .is_ok_and(|t| e.is_instance(py, &t));
+                    if rejected || e.is_instance_of::<PyValueError>(py) {
+                        denied()
+                    } else {
+                        e
+                    }
+                })
+            })?;
+            Python::attach(|py| {
+                let value = convert::to_json(activity.bind(py))?;
+                let this = slf.borrow(py);
+                let Some(message) = policy::normalize(&value, &this._app_id, &this._tenant_id)
+                else {
+                    return Ok(py.None());
+                };
+                let url = value["serviceUrl"].as_str().unwrap_or("");
+                this.validate_url(py, url)?;
+                let claim = claims
+                    .bind(py)
+                    .call_method1("get_claim_value", ("serviceurl",))?
+                    .extract::<Option<String>>()?;
+                policy::claimed_service_url(url, claim.as_deref()).map_err(|_| denied())?;
+                convert::to_message(py, &message)
+            })
+        })
+    }
     fn reply(slf: Py<Self>, py: Python<'_>, source: Object, content: Object) -> Output {
         host::coroutine(py, async move {
             let source_host = Python::attach(|py| source.clone_ref(py));
@@ -686,7 +742,8 @@ impl Teams {
                     let kw = PyDict::new(py);
                     kw.set_item("type", "message")?;
                     kw.set_item("text", &content)?;
-                    kw.set_item("text_format", "plain")?;
+                    // The mode Microsoft recommends for model output: tables, fenced code and task lists.
+                    kw.set_item("text_format", "extendedmarkdown")?;
                     let send = Py::new(
                         py,
                         TeamsSend {
