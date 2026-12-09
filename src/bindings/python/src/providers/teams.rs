@@ -32,10 +32,10 @@ pub fn load_teams(py: Python<'_>) -> Output {
 }
 #[pyfunction]
 fn teams_getattr(py: Python<'_>, name: &str) -> Output {
-    if name == "Teams" {
+    if name == "Teams" || name == "TeamsError" {
         Ok(py
             .import("agentchat.channels.teams.adapter")?
-            .getattr("Teams")?
+            .getattr(name)?
             .unbind())
     } else {
         Err(PyAttributeError::new_err(format!(
@@ -45,7 +45,7 @@ fn teams_getattr(py: Python<'_>, name: &str) -> Output {
 }
 #[pyfunction]
 fn teams_dir() -> Vec<&'static str> {
-    vec!["Teams"]
+    vec!["Teams", "TeamsError"]
 }
 #[pyfunction]
 #[pyo3(signature=(event,*,app_id,tenant_id))]
@@ -132,6 +132,53 @@ impl Teams {
             .is_truthy()?;
         policy::validate_service_url(url, allowed).map_err(PyValueError::new_err)
     }
+    /// The verified token must be the Bot Connector's own, for this activity's service URL.
+    fn connector(claims: &Bound<'_, PyAny>, url: &str) -> PyResult<()> {
+        let claim = |name: &str| -> Option<String> {
+            let value = claims.call_method1("get_claim_value", (name,)).ok()?;
+            value.extract().ok()
+        };
+        policy::connector_token(claim("iss").as_deref(), claim("serviceurl").as_deref(), url)
+            .map_err(PyPermissionError::new_err)
+    }
+}
+pyo3::create_exception!(
+    agentchat._native,
+    TeamsError,
+    PyRuntimeError,
+    "Microsoft refused a reply, or was never reached, so the reply was not sent."
+);
+/// A reply Microsoft answered with an error, or that never reached it, as `TeamsError`.
+/// Anything else leaves the outcome unknown and is raised unchanged.
+fn refused(error: PyErr) -> PyErr {
+    Python::attach(|py| {
+        let typed = || -> PyResult<Option<PyErr>> {
+            let aiohttp = py.import("aiohttp")?;
+            let value = error.value(py);
+            let (status, wait) = if value.is_instance(&aiohttp.getattr("ClientResponseError")?)? {
+                let status = value.getattr("status")?.extract::<u16>()?;
+                let header = value
+                    .getattr("headers")?
+                    .call_method1("get", ("Retry-After",))
+                    .ok()
+                    .and_then(|v| v.extract::<String>().ok());
+                (Some(status), policy::retry_after(status, header.as_deref()))
+            } else if value.is_instance(&aiohttp.getattr("ClientConnectorError")?)? {
+                (None, Some(30.0)) // The request never reached Microsoft.
+            } else {
+                return Ok(None);
+            };
+            let raised = TeamsError::new_err(match status {
+                Some(status) => format!("Teams refused the reply with HTTP {status}"),
+                None => "Teams was not reached".to_owned(),
+            });
+            raised.value(py).setattr("status", status)?;
+            raised.value(py).setattr("retry_after", wait)?;
+            raised.set_cause(py, Some(error.clone_ref(py)));
+            Ok(Some(raised))
+        };
+        typed().ok().flatten().unwrap_or(error)
+    })
 }
 #[pymethods]
 impl Teams {
@@ -644,7 +691,15 @@ impl Teams {
                 else {
                     return Ok(py.None());
                 };
-                this.validate_url(py, value["serviceUrl"].as_str().unwrap_or(""))?;
+                let url = value["serviceUrl"].as_str().unwrap_or("");
+                this.validate_url(py, url)?;
+                Self::connector(&context.bind(py).getattr("identity")?, url).map_err(|_| {
+                    http_error(
+                        py,
+                        "HTTPUnauthorized",
+                        Some("Teams request is not authenticated"),
+                    )
+                })?;
                 let message = convert::to_message(py, &message)?;
                 if !this
                     ._delivery
@@ -711,11 +766,7 @@ impl Teams {
                 };
                 let url = value["serviceUrl"].as_str().unwrap_or("");
                 this.validate_url(py, url)?;
-                let claim = claims
-                    .bind(py)
-                    .call_method1("get_claim_value", ("serviceurl",))?
-                    .extract::<Option<String>>()?;
-                policy::claimed_service_url(url, claim.as_deref()).map_err(|_| denied())?;
+                Self::connector(claims.bind(py), url)?;
                 convert::to_message(py, &message)
             })
         })
@@ -775,7 +826,8 @@ impl Teams {
                 vec![app_id, activity, callback],
                 vec![],
             )
-            .await?;
+            .await
+            .map_err(refused)?;
             Python::attach(|py| {
                 let receipt = send
                     .borrow(py)
@@ -819,6 +871,7 @@ impl TeamsSend {
 }
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Teams>()?;
+    m.add("TeamsError", m.py().get_type::<TeamsError>())?;
     m.add_function(wrap_pyfunction!(load_teams, m)?)?;
     m.add_function(wrap_pyfunction!(teams_getattr, m)?)?;
     m.add_function(wrap_pyfunction!(teams_dir, m)?)?;

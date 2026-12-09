@@ -215,20 +215,31 @@ pub fn validate_service_url(raw: &str, allowed_host: bool) -> Result<(), &'stati
     }
     Ok(())
 }
-/// A Bot Connector token names the service that sent it. An absent claim adds no check.
-pub fn claimed_service_url(activity: &str, claim: Option<&str>) -> Result<(), &'static str> {
-    let host = |raw: &str| {
-        url::Url::parse(raw)
-            .ok()?
-            .host_str()
-            .map(str::to_ascii_lowercase)
-    };
-    match claim.filter(|v| !v.is_empty()) {
-        Some(claim) if host(claim).is_none() || host(claim) != host(activity) => {
-            Err("Teams service URL does not match its token")
-        }
-        _ => Ok(()),
+/// Microsoft's rule for a request from the Bot Connector: the connector issued its token,
+/// and the token names the service URL of the activity. A token from the tenant's own
+/// sign-in service proves neither who sent the activity nor what it contains.
+pub fn connector_token(
+    issuer: Option<&str>,
+    claim: Option<&str>,
+    activity: &str,
+) -> Result<(), &'static str> {
+    if issuer == Some("https://api.botframework.com")
+        && claim.is_some_and(|v| v.eq_ignore_ascii_case(activity))
+    {
+        return Ok(());
     }
+    Err("Teams request is not from the Bot Connector")
+}
+/// Seconds to wait before sending a refused reply again, or `None` when Microsoft's
+/// answer is final. Microsoft lists 412, 429, 502 and 504 as the statuses to retry.
+pub fn retry_after(status: u16, header: Option<&str>) -> Option<f64> {
+    matches!(status, 412 | 429 | 502 | 504).then(|| {
+        header
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(30.0)
+            .clamp(1.0, 3600.0)
+    })
 }
 #[derive(Debug, Clone)]
 pub struct Destination {
@@ -326,12 +337,44 @@ mod tests {
         assert!(text_payload(&"😀".repeat(6001)).is_err());
     }
     #[test]
-    fn token_claim_binds_the_service_host() {
-        let url = "https://smba.trafficmanager.net/amer/";
-        assert!(claimed_service_url(url, None).is_ok());
-        assert!(claimed_service_url(url, Some("https://SMBA.trafficmanager.net/emea/")).is_ok());
-        assert!(claimed_service_url(url, Some("https://other.botframework.com/")).is_err());
-        assert!(claimed_service_url(url, Some("not a url")).is_err());
+    fn only_a_connector_token_for_this_service_url_is_accepted() {
+        let (connector, url) = (
+            Some("https://api.botframework.com"),
+            "https://smba.trafficmanager.net/amer/",
+        );
+        assert!(connector_token(connector, Some(url), url).is_ok());
+        assert!(connector_token(
+            connector,
+            Some("https://SMBA.trafficmanager.net/amer/"),
+            url
+        )
+        .is_ok());
+        assert!(connector_token(
+            connector,
+            Some("https://smba.trafficmanager.net/emea/"),
+            url
+        )
+        .is_err());
+        assert!(connector_token(connector, None, url).is_err());
+        let tenant = Some("https://login.microsoftonline.com/tenant/v2.0");
+        assert!(connector_token(tenant, Some(url), url).is_err());
+        assert!(connector_token(None, Some(url), url).is_err());
+    }
+    #[test]
+    fn only_transient_refusals_are_retried_after_a_bounded_wait() {
+        assert_eq!(retry_after(429, Some("7")), Some(7.0));
+        assert_eq!(retry_after(429, Some("0")), Some(1.0));
+        assert_eq!(retry_after(429, Some("86400")), Some(3600.0));
+        for status in [412, 502, 504] {
+            assert_eq!(retry_after(status, None), Some(30.0));
+        }
+        assert_eq!(
+            retry_after(429, Some("Wed, 09 Dec 2026 01:00:00 GMT")),
+            Some(30.0)
+        );
+        for status in [400, 401, 403, 404, 500, 503] {
+            assert_eq!(retry_after(status, Some("1")), None);
+        }
     }
     #[test]
     fn validate_before_connector() {

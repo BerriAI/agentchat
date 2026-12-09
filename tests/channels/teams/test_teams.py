@@ -1,18 +1,27 @@
 import asyncio
 import importlib
+import json
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import jwt
 import pytest
+from aiohttp import ClientConnectorError, ClientResponseError
 from aiohttp.test_utils import TestClient, TestServer
+from cryptography.hazmat.primitives.asymmetric import rsa
 from microsoft_agents.activity import Activity
 from microsoft_agents.hosting.core import ClaimsIdentity
 
-from agentchat.channels.teams import Teams
+from agentchat.channels.teams import Teams, TeamsError
 from agentchat.channels.teams.events import normalize
 from tests.support.receipts import Receipt
 from tests.support.teams import APP_ID, TENANT_ID, teams_adapter, teams_event
+
+SERVICE_URL = teams_event()["serviceUrl"]
+# What the Bot Connector's own token carries for an activity from SERVICE_URL.
+CONNECTOR = {"iss": "https://api.botframework.com", "serviceurl": SERVICE_URL}
 
 
 def make_channel(**options):
@@ -119,7 +128,7 @@ async def test_authenticated_endpoint_returns_before_handler_and_backpressures(m
         "_authorize_request",
         AsyncMock(
             return_value=ClaimsIdentity(
-                {"aud": APP_ID, "iss": "https://api.botframework.com"},
+                {"aud": APP_ID, **CONNECTOR},
                 "JWT",
             )
         ),
@@ -146,7 +155,7 @@ async def test_https_url_is_checked_before_sdk_allocates_connector(monkeypatch):
         "_authorize_request",
         AsyncMock(
             return_value=ClaimsIdentity(
-                {"aud": APP_ID, "iss": "https://api.botframework.com"},
+                {"aud": APP_ID, **CONNECTOR},
                 "JWT",
             )
         ),
@@ -197,7 +206,8 @@ async def test_on_turn_normalization_uses_sdk_aliases_and_missing_receipt_is_err
 
     channel.bind(receive)
     activity = Activity.model_validate(teams_event())
-    await channel.on_turn(SimpleNamespace(activity=activity))
+    identity = ClaimsIdentity({"aud": APP_ID, **CONNECTOR}, "JWT")
+    await channel.on_turn(SimpleNamespace(activity=activity, identity=identity))
     await channel.close()
     assert seen[0].text == "hello"
     with pytest.raises(ValueError):
@@ -206,7 +216,8 @@ async def test_on_turn_normalization_uses_sdk_aliases_and_missing_receipt_is_err
 
 def authenticated(monkeypatch, **claims):
     validator = importlib.import_module("microsoft_agents.hosting.core").JwtTokenValidator
-    validate = AsyncMock(return_value=ClaimsIdentity({"aud": APP_ID, **claims}, "JWT"))
+    identity = ClaimsIdentity({"aud": APP_ID, **CONNECTOR, **claims}, "JWT")
+    validate = AsyncMock(return_value=identity)
     monkeypatch.setattr(validator, "validate_token", validate)
     return validate
 
@@ -249,18 +260,90 @@ async def test_accept_returns_a_message_a_later_process_can_answer(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_accept_checks_the_service_url_of_an_authenticated_activity(monkeypatch):
-    authenticated(monkeypatch, serviceurl="https://smba.trafficmanager.net/emea/")
+async def test_accept_refuses_a_service_url_outside_microsoft(monkeypatch):
+    authenticated(monkeypatch, serviceurl="https://evil.example/")
     channel, _, _, _ = make_channel()
     try:
-        assert (await channel.accept("Bearer token", teams_event())).text == "hello"
         with pytest.raises(ValueError, match="HTTPS Microsoft"):
             await channel.accept("Bearer token", teams_event(serviceUrl="https://evil.example/"))
-        # An allowed Microsoft host that the token was not issued for.
-        with pytest.raises(PermissionError, match="not authenticated"):
-            await channel.accept(
-                "Bearer token", teams_event(serviceUrl="https://europe.webchat.botframework.com/"),
-            )
+    finally:
+        await channel.close()
+
+
+def signed(monkeypatch, **claims):
+    """A token Microsoft's SDK verifies for real; only the download of signing keys is replaced."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
+    validator = importlib.import_module("microsoft_agents.hosting.core").JwtTokenValidator
+    monkeypatch.setattr(validator._jwk_client_manager, "get_signing_key", AsyncMock(
+        return_value=jwt.PyJWK.from_dict({**public, "kid": "key", "alg": "RS256"}),
+    ))
+    now = int(time.time())
+    payload = {"aud": APP_ID, "nbf": now, "exp": now + 600, **claims}
+    return "Bearer " + jwt.encode(payload, key, "RS256", headers={"kid": "key"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claims", [
+    # Any application registered in the tenant can get a token for this app from the tenant.
+    {"iss": f"https://login.microsoftonline.com/{TENANT_ID}/v2.0", "tid": TENANT_ID},
+    {"iss": f"https://sts.windows.net/{TENANT_ID}/", "tid": TENANT_ID, "serviceurl": SERVICE_URL},
+    {"iss": "https://api.botframework.com"},
+    {**CONNECTOR, "serviceurl": "https://smba.trafficmanager.net/emea/"},
+])
+async def test_accept_takes_only_the_bot_connectors_token_for_the_activity(monkeypatch, claims):
+    channel, _, _, _ = make_channel()
+    try:
+        accepted = await channel.accept(signed(monkeypatch, **CONNECTOR), teams_event())
+        assert accepted.text == "hello"
+        with pytest.raises(PermissionError, match="Bot Connector"):
+            await channel.accept(signed(monkeypatch, **claims), teams_event())
+    finally:
+        await channel.close()
+
+
+@pytest.mark.asyncio
+async def test_the_built_in_endpoint_refuses_a_token_from_the_tenant(monkeypatch):
+    channel, _, _, _ = make_channel()
+    channel.bind(AsyncMock(side_effect=AssertionError("The message reached the handler.")))
+    middleware = importlib.import_module(
+        "microsoft_agents.hosting.aiohttp.jwt_authorization_middleware",
+    )
+    tenant = {"aud": APP_ID, "iss": f"https://login.microsoftonline.com/{TENANT_ID}/v2.0"}
+    monkeypatch.setattr(
+        middleware, "_authorize_request", AsyncMock(return_value=ClaimsIdentity(tenant, "JWT")),
+    )
+    try:
+        async with TestClient(TestServer(channel.create_app())) as client:
+            assert (await client.post("/api/messages", json=teams_event())).status == 401
+    finally:
+        await channel.close()
+
+
+def refusal(status, **headers):
+    request = SimpleNamespace(real_url=SERVICE_URL)
+    return ClientResponseError(request, (), status=status, headers=headers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("error", "status", "retry_after"), [
+    (refusal(429, **{"Retry-After": "7"}), 429, 7.0),
+    (refusal(502), 502, 30.0),
+    (refusal(403), 403, None),
+    (ClientConnectorError(SimpleNamespace(host="h", port=443, ssl=True), OSError()), None, 30.0),
+])
+async def test_a_refused_reply_says_whether_and_when_to_send_it_again(error, status, retry_after):
+    channel, receipt, _, _ = make_channel()
+    source = normalize(teams_event(), app_id=APP_ID, tenant_id=TENANT_ID)
+    receipt.error = error
+    try:
+        with pytest.raises(TeamsError) as refused:
+            await channel.reply(source, "answer")
+        assert (refused.value.status, refused.value.retry_after) == (status, retry_after)
+        assert refused.value.__cause__ is error
+        receipt.error = TimeoutError()  # Microsoft may have taken the message: not a refusal.
+        with pytest.raises(TimeoutError):
+            await channel.reply(source, "answer")
     finally:
         await channel.close()
 
