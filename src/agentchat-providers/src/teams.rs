@@ -67,7 +67,16 @@ pub fn normalize(event: &Value, app_id: &str, tenant_id: &str) -> Option<Message
     let conversation = event.get("conversation")?.as_object()?;
     let sender = event.get("from")?.as_object()?;
     let recipient = event.get("recipient")?.as_object()?;
-    if event.get("channelData")?.get("tenant")?.get("id")?.as_str() != Some(tenant_id) {
+    // Teams names the tenant on the conversation, in channel data, or both.
+    let mut tenants = [
+        conversation.get("tenantId"),
+        event.pointer("/channelData/tenant/id"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|v| !v.is_null())
+    .peekable();
+    if tenants.peek().is_none() || tenants.any(|v| v.as_str() != Some(tenant_id)) {
         return None;
     }
     let recipient_id = recipient.get("id")?.as_str()?;
@@ -181,6 +190,7 @@ pub fn normalize(event: &Value, app_id: &str, tenant_id: &str) -> Option<Message
             "app_id": app_id,
             "tenant_id": tenant_id,
             "activity_id": activity_id,
+            "sender_object_id": sender.get("aadObjectId"),
             "continuation_activity": route,
         })
         .as_object()?
@@ -204,6 +214,21 @@ pub fn validate_service_url(raw: &str, allowed_host: bool) -> Result<(), &'stati
         return Err(invalid);
     }
     Ok(())
+}
+/// A Bot Connector token names the service that sent it. An absent claim adds no check.
+pub fn claimed_service_url(activity: &str, claim: Option<&str>) -> Result<(), &'static str> {
+    let host = |raw: &str| {
+        url::Url::parse(raw)
+            .ok()?
+            .host_str()
+            .map(str::to_ascii_lowercase)
+    };
+    match claim.filter(|v| !v.is_empty()) {
+        Some(claim) if host(claim).is_none() || host(claim) != host(activity) => {
+            Err("Teams service URL does not match its token")
+        }
+        _ => Ok(()),
+    }
 }
 #[derive(Debug, Clone)]
 pub struct Destination {
@@ -299,6 +324,14 @@ mod tests {
     fn enforce_bytes() {
         assert!(text_payload(&"😀".repeat(6000)).is_ok());
         assert!(text_payload(&"😀".repeat(6001)).is_err());
+    }
+    #[test]
+    fn token_claim_binds_the_service_host() {
+        let url = "https://smba.trafficmanager.net/amer/";
+        assert!(claimed_service_url(url, None).is_ok());
+        assert!(claimed_service_url(url, Some("https://SMBA.trafficmanager.net/emea/")).is_ok());
+        assert!(claimed_service_url(url, Some("https://other.botframework.com/")).is_err());
+        assert!(claimed_service_url(url, Some("not a url")).is_err());
     }
     #[test]
     fn validate_before_connector() {

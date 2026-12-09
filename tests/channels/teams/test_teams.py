@@ -48,7 +48,7 @@ async def test_actual_microsoft_sdk_reply_routing(kind):
         assert sent.from_property.id == f"28:{APP_ID}"
         assert sent.recipient.id == "29:alice"
         assert sent.reply_to_id == ("root" if kind == "channel" else None)
-        assert sent.text_format == "plain"
+        assert sent.text_format == "extendedmarkdown"
         assert response.thread_id == source.thread_id
         connector.close.assert_awaited_once()
     finally:
@@ -202,3 +202,74 @@ async def test_on_turn_normalization_uses_sdk_aliases_and_missing_receipt_is_err
     assert seen[0].text == "hello"
     with pytest.raises(ValueError):
         await channel.reply(replace(seen[0], metadata={}), "answer")
+
+
+def authenticated(monkeypatch, **claims):
+    validator = importlib.import_module("microsoft_agents.hosting.core").JwtTokenValidator
+    validate = AsyncMock(return_value=ClaimsIdentity({"aud": APP_ID, **claims}, "JWT"))
+    monkeypatch.setattr(validator, "validate_token", validate)
+    return validate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "authorization", [None, "", "Basic x", "Bearer", "Bearer a b", "Bearer invalid"],
+)
+async def test_accept_rejects_unauthenticated_requests(authorization):
+    channel, _, _, _ = make_channel()
+    try:
+        with pytest.raises(PermissionError, match="not authenticated"):
+            await channel.accept(authorization, teams_event())
+    finally:
+        await channel.close()
+
+
+@pytest.mark.asyncio
+async def test_accept_returns_a_message_a_later_process_can_answer(monkeypatch):
+    validate = authenticated(monkeypatch)
+    channel, _, _, _ = make_channel()
+    sender = {"id": "29:alice", "aadObjectId": "33333333-3333-3333-3333-333333333333"}
+    try:
+        message = await channel.accept("bearer token", teams_event(**{"from": sender}))
+        assert await channel.accept("Bearer token", teams_event(type="typing")) is None
+    finally:
+        await channel.close()
+    validate.assert_awaited_with("token")
+    assert message.text == "hello"
+    assert message.metadata["sender_object_id"] == sender["aadObjectId"]
+    # No receiver was bound and the accepting adapter is closed: the host saved the
+    # message and a fresh adapter for the same app delivers the answer.
+    later, receipt, _, _ = make_channel()
+    try:
+        response = await later.reply(message, "answer")
+        assert receipt.calls[0][0][-1].recipient.id == "29:alice"
+        assert response.conversation_id == message.conversation_id
+    finally:
+        await later.close()
+
+
+@pytest.mark.asyncio
+async def test_accept_checks_the_service_url_of_an_authenticated_activity(monkeypatch):
+    authenticated(monkeypatch, serviceurl="https://smba.trafficmanager.net/emea/")
+    channel, _, _, _ = make_channel()
+    try:
+        assert (await channel.accept("Bearer token", teams_event())).text == "hello"
+        with pytest.raises(ValueError, match="HTTPS Microsoft"):
+            await channel.accept("Bearer token", teams_event(serviceUrl="https://evil.example/"))
+        # An allowed Microsoft host that the token was not issued for.
+        with pytest.raises(PermissionError, match="not authenticated"):
+            await channel.accept(
+                "Bearer token", teams_event(serviceUrl="https://europe.webchat.botframework.com/"),
+            )
+    finally:
+        await channel.close()
+
+
+def test_tenant_is_read_from_the_conversation_or_channel_data():
+    personal = teams_event(conversation={
+        "id": "conversation", "conversationType": "personal", "tenantId": TENANT_ID,
+    })
+    del personal["channelData"]
+    assert normalize(personal, app_id=APP_ID, tenant_id=TENANT_ID).text == "hello"
+    personal["channelData"] = {"tenant": {"id": "other"}}
+    assert normalize(personal, app_id=APP_ID, tenant_id=TENANT_ID) is None

@@ -60,14 +60,27 @@ injects a Microsoft `CloudAdapter` for tests or a host-owned connector factory;
 the adapter's turn-error handler is replaced so errors propagate rather than
 posting diagnostics to the conversation.
 
+A host with its own HTTP server and durable inbox calls
+`await teams.accept(authorization_header, activity)` from its route. It applies
+the same token, tenant and service URL checks and returns the normalized
+`Message`, or `None` for an activity that is not an addressed message.
+`PermissionError` means respond 401 and `ValueError` 400. Save the message
+before acknowledging: Teams can redeliver, so use `Message.id` as the duplicate
+key. Any later `Teams` instance for the same app can `reply()` to the saved
+message. `metadata["sender_object_id"]` with `metadata["tenant_id"]` identifies
+the Microsoft Entra user.
+
 Normal messages are acknowledged with HTTP 202 after admission to bounded
 background work; replies use a fresh continuation context, not an expired HTTP
 turn. A full queue returns 503 before admission. See [delivery semantics](providers.md#delivery-and-shutdown).
 
-Replies use plain text and accept up to 24,000 UTF-8 bytes, leaving room for the
+Replies are sent as Teams
+[extended Markdown](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/format-your-bot-messages),
+so Markdown from a model renders with tables, fenced code and task lists. HTML is
+not rendered. A reply accepts up to 24,000 UTF-8 bytes, leaving room for the
 activity envelope below Teams' message limit. Split larger answers into separate
-replies. Incoming file/card metadata is retained, but download, upload, card
-actions, rich replies, and native-history capabilities are not implemented here.
+replies. Incoming file/card metadata is retained, but download, upload, cards,
+card actions, and native-history capabilities are not implemented here.
 
 ## Troubleshooting and maintenance
 
