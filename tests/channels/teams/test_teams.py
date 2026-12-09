@@ -236,7 +236,6 @@ async def test_accept_returns_a_message_a_later_process_can_answer(monkeypatch):
         await channel.close()
     validate.assert_awaited_with("token")
     assert message.text == "hello"
-    assert message.metadata["conversation_type"] == "personal"
     assert message.metadata["sender_object_id"] == sender["aadObjectId"]
     # No receiver was bound and the accepting adapter is closed: the host saved the
     # message and a fresh adapter for the same app delivers the answer.

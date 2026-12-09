@@ -190,7 +190,6 @@ pub fn normalize(event: &Value, app_id: &str, tenant_id: &str) -> Option<Message
             "app_id": app_id,
             "tenant_id": tenant_id,
             "activity_id": activity_id,
-            "conversation_type": conversation.get("conversationType"),
             "sender_object_id": sender.get("aadObjectId"),
             "continuation_activity": route,
         })
